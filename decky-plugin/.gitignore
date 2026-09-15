@@ -1,4 +1,5 @@
 node_modules/
+package-lock.json
 dist/
 dist-pkg/
 *.zip
@@ -14,9 +15,13 @@ py_modules/retroarch_ai/overlay.py
 py_modules/retroarch_ai/cache.py
 py_modules/retroarch_ai/retroarch_translate.py
 py_modules/retroarch_ai/server_manager.py
+py_modules/retroarch_ai/decky_service.py
 
 # Vendored Python wheels (installed by package.sh / deploy.sh)
+# Per-ABI layout: py_modules/pillow/cp3XX/{PIL,Pillow.libs,...}
 py_modules/PIL/
+py_modules/PIL.libs/
+py_modules/pillow/
 py_modules/pillow*/
 py_modules/Pillow*.dist-info/
 

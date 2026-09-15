@@ -59,9 +59,10 @@ PNG base64 → LRU cache check → Vision LLM OCR → MT translate → JSON resp
 | `src/translate.py` | MT (paid model or free Hunyuan-MT-7B fallback) |
 | `src/overlay.py` | Pillow-based text overlay with speaker detection |
 | `src/cache.py` | LRU cache keyed on downsampled screenshot crops |
-| `src/server_manager.py` | `ThreadingHTTPServer` in a daemon thread, delegates log capture to `log_buffer` |
+| `src/server_manager.py` | `ThreadingHTTPServer` in a daemon thread (standalone / non-frozen hosts), delegates log capture to `log_buffer` |
+| `src/decky_service.py` | Decky subprocess entry point (`python3 -m retroarch_ai.decky_service`), maps SIGTERM to clean shutdown |
 | `src/log_buffer.py` | Thread-safe bounded log buffer (1000 lines), API key redaction, stdout/stderr tee, `snapshot_logs()` and `get_recent_logs()` |
-| `decky-plugin/main.py` | Decky backend: RPC methods, env bootstrap, server lifecycle |
+| `decky-plugin/main.py` | Decky backend: RPC methods, env bootstrap, system-Python subprocess lifecycle (`_ServiceProcess`) |
 | `decky-plugin/src/` | Decky frontend: StatusPanel, GameSelector, ApiKeySettings, LogViewer |
 | `templates/game_config.yaml` | Built-in game configs (glossary, phrases, tones) |
 
@@ -101,6 +102,28 @@ This copies all `.py` files from `src/` into the vendored directory, skipping `_
 
 ## Decky plugin conventions
 
+**Runtime split (Decky v3+):** Decky Loader v3 is a onefile PyInstaller binary and
+runs plugins in-process (`sandboxed_plugin.py` execs `main.py`). Its bundled
+stdlib only contains modules the loader itself uses — `http.server`,
+`urllib.request`, etc. are missing, so importing `server_manager`/`http_server`
+in the loader process fails with `ModuleNotFoundError`. `main.py` therefore
+spawns the actual service as a subprocess under the **system Python**
+(`/usr/bin/python3` on SteamOS; `sys.executable` in local non-frozen testing),
+invoking `retroarch_ai.decky_service` with the plugin's `py_modules` on
+`PYTHONPATH`; the loader side only imports stdlib-safe modules (`config`,
+`game_config`, `log_buffer`) and pumps subprocess stdout into `log_buffer`.
+Never import the HTTP/OCR/translate/overlay modules directly from `main.py`.
+
+**Per-ABI Pillow:** SteamOS releases ship different `/usr/bin/python3`
+versions (3.11 on 3.7, newer on later releases), and Pillow's `_imaging.so`
+is CPython-ABI-specific (wrong ABI → `cannot import name '_imaging' from PIL`).
+`package.sh` vendors one manylinux wheel per supported ABI under
+`decky-plugin/py_modules/pillow/cp{311,312,313}/`; `_select_interpreter()` in
+`main.py` probes each candidate interpreter (`python3` on PATH, then versioned
+paths), matches the ABI tag to a vendored dir, and preflights `import PIL.Image`
+before spawning the service. Frozen-mode subprocess env is scrubbed of
+`PYTHONHOME`/`PYTHONPATH`/`LD_LIBRARY_PATH`/`_PYI*` inherited from the loader.
+
 - Settings persisted to `decky.DECKY_PLUGIN_SETTINGS_DIR/settings.json`
 - `_inject_env()` sets env vars BEFORE first `retroarch_ai` import
 - `_apply_env_from_settings()` handles API keys + listen_port only (NOT game_id)
@@ -109,6 +132,15 @@ This copies all `.py` files from `src/` into the vendored directory, skipping `_
 
 ## API settings flow
 
-Settings read from `os.environ` on every request → changes take effect without restart. Web UI POST to `/settings` saves JSON + applies to env. Decky plugin does same via `save_settings` RPC.
+The shared `settings.json` (`SERVICE_SETTINGS_PATH`; in Decky mode identical to
+the plugin's `SETTINGS_FILE`) uses **lowercase** key names; `config.py`
+accepts lowercase or uppercase at import time. The web UI POST to `/settings`
+(subprocess) applies keys live to its own env/config; the Decky loader process
+can't see another process' environment, so `_sync_env_from_settings()` in
+`decky-plugin/main.py` watches the file's mtime and mirrors the six service
+keys into its `os.environ` before `get_status` (3s frontend poll) and before
+spawning/restarting the subprocess. Decky `save_settings` writes the same
+file directly. Standalone/Docker settings take effect live in-process; restarts
+re-apply them from the file via `config.py`.
 
 SSL is unverified via custom context (SteamOS may have incomplete CA certs).

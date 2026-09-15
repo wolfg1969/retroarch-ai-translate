@@ -13,7 +13,11 @@ Deck Quick Access Menu.
 
 ## Requirements
 
-- Steam Deck with [Decky Loader](https://decky.xyz) installed
+- Steam Deck with [Decky Loader](https://decky.xyz) installed (v3+)
+- System Python 3 (`/usr/bin/python3` — preinstalled on SteamOS). Decky v3
+  runs plugins inside its own PyInstaller-packaged Python that lacks parts of
+  the standard library (`http.server`); the service therefore runs as a
+  subprocess under the system Python.
 - RetroArch installed (Flatpak or native)
 - A Vision API key (e.g., [SiliconFlow](https://siliconflow.cn))
 - Optional: a Translate API key (falls back to free MT model)

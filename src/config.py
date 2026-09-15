@@ -74,7 +74,10 @@ if SERVICE_SETTINGS_PATH.exists():
         _saved = json.loads(SERVICE_SETTINGS_PATH.read_text())
         if isinstance(_saved, dict):
             for _key in _SETTINGS_KEYS:
-                if _saved.get(_key):
-                    globals()[_key] = _saved[_key]
+                # The web UI / Decky plugin persist lowercase names; accept
+                # the uppercase env-var form as well.
+                _val = _saved.get(_key) or _saved.get(_key.lower())
+                if _val:
+                    globals()[_key] = _val
     except Exception:
         pass

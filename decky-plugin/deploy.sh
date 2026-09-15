@@ -28,8 +28,27 @@ echo "========================================="
 # ── Build ────────────────────────────────────────────────────
 echo "[1/4] Syncing + deps + building"
 bash sync-py-modules.sh
-pip install --platform manylinux2014_x86_64 --python-version 311 --only-binary=:all: --target="$SCRIPT_DIR/py_modules" --upgrade "Pillow>=10.0.0" 2>&1
-pnpm run build
+# Vendor one Pillow wheel per supported CPython ABI (see package.sh)
+rm -rf "$SCRIPT_DIR/py_modules/PIL" \
+       "$SCRIPT_DIR"/py_modules/PIL.libs \
+       "$SCRIPT_DIR"/py_modules/pillow-*.dist-info \
+       "$SCRIPT_DIR/py_modules/pillow"
+for PY_VER in 311 312 313; do
+  pip install --platform manylinux_2_28_x86_64 --python-version "$PY_VER" \
+    --implementation cp --abi "cp$PY_VER" --only-binary=:all: \
+    --target="$SCRIPT_DIR/py_modules/pillow/cp$PY_VER" --upgrade \
+    "Pillow>=10.0.0" 2>&1 || rm -rf "$SCRIPT_DIR/py_modules/pillow/cp$PY_VER"
+done
+if command -v pnpm >/dev/null 2>&1; then
+  JS_PKG_MGR=(pnpm)
+elif command -v npm >/dev/null 2>&1; then
+  JS_PKG_MGR=(npm)
+else
+  echo "ERROR: neither pnpm nor npm found. Install Node.js 18+ first." >&2
+  exit 1
+fi
+[ -d node_modules ] || "${JS_PKG_MGR[@]}" install
+"${JS_PKG_MGR[@]}" run build
 
 # ── Copy ─────────────────────────────────────────────────────
 echo ""

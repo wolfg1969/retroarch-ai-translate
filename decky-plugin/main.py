@@ -5,10 +5,13 @@ named ``Plugin``.  All public methods are exposed as RPC endpoints to the
 frontend React app.
 """
 
+import atexit
 import json
 import os
 import shutil
+import subprocess
 import sys
+import threading
 from typing import Any
 
 # The decky module is injected by Decky Loader at runtime — it is NOT
@@ -42,6 +45,228 @@ if _PY_MODULES not in sys.path:
     sys.path.insert(0, _PY_MODULES)
 
 
+# ── Service subprocess ─────────────────────────────────────────────────
+#
+# Decky Loader v3+ executes plugins inside a PyInstaller-frozen Python
+# binary that only bundles the stdlib modules the loader itself needs.
+# `http.server` and `urllib` are NOT in that bundle, so the translation
+# service cannot run in the loader process.  Instead spawn it under the
+# system Python (full stdlib; the Pillow wheel is vendored in py_modules).
+# One Pillow wheel per supported CPython ABI, vendored by package.sh:
+#   py_modules/pillow/cp311/{PIL,Pillow.libs,...}
+# SteamOS releases ship different /usr/bin/python3 versions (3.11 on 3.7,
+# newer on later releases), and a cp311 _imaging.so cannot load on 3.13.
+_PILLOW_VENDOR_ROOT = os.path.join(_PY_MODULES, "pillow")
+_SYSTEM_PYTHON_CANDIDATES = (
+    "/usr/bin/python3.13",
+    "/usr/bin/python3.12",
+    "/usr/bin/python3.11",
+    "/usr/bin/python3.14",
+    "/usr/bin/python3.10",
+    "/usr/local/bin/python3",
+    "/usr/bin/python3",
+)
+
+
+def _scrubbed_env(env: dict[str, str]) -> dict[str, str]:
+    """Env without PyInstaller bootloader leakage (for frozen mode)."""
+    env.pop("PYTHONHOME", None)
+    env.pop("PYTHONPATH", None)
+    env["LD_LIBRARY_PATH"] = ""
+    for key in [k for k in env if k.startswith("_PYI")]:
+        env.pop(key, None)
+    return env
+
+
+def _probe_python(exe: str, env: dict[str, str] | None) -> str | None:
+    """Return the interpreter's ABI tag suffix, e.g. 'cp313' (None on failure)."""
+    try:
+        out = subprocess.check_output(
+            [
+                exe,
+                "-c",
+                "import sys;print('cp%d%d' % sys.version_info[:2])",
+            ],
+            env=env,
+            stderr=subprocess.DEVNULL,
+            timeout=5,
+        )
+        return out.decode().strip() or None
+    except (OSError, subprocess.SubprocessError):
+        return None
+
+
+def _select_interpreter() -> tuple[str, str | None, str | None]:
+    """Pick a full-stdlib Python and a matching vendored Pillow tree.
+
+    Returns (interpreter, abi_tag, pillow_dir); pillow_dir is None when no
+    vendored ABI matches (the interpreter may still provide a system Pillow).
+    """
+    frozen = getattr(sys, "frozen", False)
+    scrubbed = _scrubbed_env(os.environ.copy()) if frozen else None
+
+    if not frozen:
+        # Running outside Decky (local testing) — reuse this interpreter.
+        exe = sys.executable or shutil.which("python3") or "python3"
+        abi = _probe_python(exe, None)
+        pillow = _vendored_pillow_dir(abi)
+        return exe, abi, pillow
+
+    candidates: list[str] = []
+    default = shutil.which("python3")
+    if default:
+        candidates.append(default)
+    for candidate in _SYSTEM_PYTHON_CANDIDATES:
+        if os.path.isfile(candidate) and os.access(candidate, os.X_OK):
+            candidates.append(candidate)
+    # Deduplicate while preserving order.
+    candidates = list(dict.fromkeys(candidates))
+    if not candidates:
+        raise RuntimeError(
+            "System Python 3 not found; the translation service needs a full "
+            "Python install (install the system 'python3' package)."
+        )
+
+    fallback = candidates[0]
+    for exe in candidates:
+        abi = _probe_python(exe, scrubbed)
+        if abi is None:
+            continue
+        pillow = _vendored_pillow_dir(abi)
+        if pillow is not None:
+            return exe, abi, pillow
+    return fallback, _probe_python(fallback, scrubbed), None
+
+
+def _vendored_pillow_dir(abi: str | None) -> str | None:
+    if abi:
+        path = os.path.join(_PILLOW_VENDOR_ROOT, abi)
+        if os.path.isdir(os.path.join(path, "PIL")):
+            return path
+    return None
+
+
+class _ServiceProcess:
+    """Runs the translation service in a system-Python subprocess."""
+
+    def __init__(self) -> None:
+        self._proc: "subprocess.Popen[str] | None" = None
+        self._reader: threading.Thread | None = None
+
+    @property
+    def running(self) -> bool:
+        return self._proc is not None and self._proc.poll() is None
+
+    def start(self) -> None:
+        if self.running:
+            return
+
+        from retroarch_ai.log_buffer import append_log
+
+        # Pick up keys saved from the web UI before copying the environment.
+        _sync_env_from_settings()
+        python_exe, abi_tag, pillow_dir = _select_interpreter()
+        env = os.environ.copy()
+        pythonpath_parts: list[str] = []
+        if pillow_dir:
+            pythonpath_parts.append(pillow_dir)
+        pythonpath_parts.append(_PY_MODULES)
+        if getattr(sys, "frozen", False):
+            # Don't let the subprocess inherit the frozen loader's bundled
+            # library path, PyInstaller variables or PYTHONHOME (which would
+            # point at the loader's temporary bundle and break system Python).
+            _scrubbed_env(env)
+        else:
+            inherited = env.get("PYTHONPATH", "")
+            if inherited:
+                pythonpath_parts.append(inherited)
+        env["PYTHONPATH"] = os.pathsep.join(pythonpath_parts)
+        env["PYTHONUNBUFFERED"] = "1"
+
+        # Fail fast with a clear message if Pillow's C extension cannot load
+        # under this interpreter (wrong ABI / missing system Pillow).
+        probe = subprocess.run(
+            [python_exe, "-c", "import PIL.Image"],
+            env=env,
+            stdin=subprocess.DEVNULL,
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.PIPE,
+            timeout=8,
+        )
+        if probe.returncode != 0:
+            detail = probe.stderr.decode(errors="replace").strip().splitlines()
+            tail = detail[-1] if detail else "unknown error"
+            raise RuntimeError(
+                f"Pillow is not importable with {python_exe} "
+                f"({abi_tag or 'unknown ABI'}, vendored: "
+                f"{pillow_dir or 'no'}): {tail}"
+            )
+
+        append_log(
+            f"Service subprocess starting: {python_exe} "
+            f"({abi_tag or 'unknown ABI'}), Pillow from "
+            f"{pillow_dir or 'system'}"
+        )
+
+        self._proc = subprocess.Popen(
+            [python_exe, "-m", "retroarch_ai.decky_service"],
+            cwd=os.path.dirname(os.path.abspath(__file__)),
+            stdin=subprocess.DEVNULL,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.STDOUT,
+            env=env,
+            text=True,
+            bufsize=1,
+        )
+        self._reader = threading.Thread(
+            target=self._pump_output, args=(self._proc,), daemon=True
+        )
+        self._reader.start()
+        append_log(f"Service subprocess started (pid {self._proc.pid})")
+
+        # Catch fast failures (bad interpreter, missing module, port in use)
+        # so start_service can surface an error instead of a dead process.
+        try:
+            rc = self._proc.wait(timeout=0.75)
+        except subprocess.TimeoutExpired:
+            return
+        append_log(f"Service subprocess exited immediately (code {rc})")
+        self._proc = None
+        raise RuntimeError(f"Service exited immediately after start (code {rc})")
+
+    @staticmethod
+    def _pump_output(proc: "subprocess.Popen[str]") -> None:
+        """Forward subprocess stdout/stderr into the in-loader log buffer."""
+        from retroarch_ai.log_buffer import append_log
+
+        try:
+            assert proc.stdout is not None
+            for line in proc.stdout:
+                append_log(line)
+        except Exception as exc:  # the reader thread must never kill the plugin
+            append_log(f"Service log reader error: {exc}")
+        code = proc.wait()
+        if code == 0:
+            append_log("Service subprocess exited")
+        else:
+            append_log(f"Service subprocess exited with code {code}")
+
+    def stop(self, timeout: float = 5.0) -> None:
+        proc, self._proc = self._proc, None
+        if proc is None:
+            return
+        if proc.poll() is None:
+            proc.terminate()
+            try:
+                proc.wait(timeout=timeout)
+            except subprocess.TimeoutExpired:
+                proc.kill()
+                proc.wait(timeout=2.0)
+        if self._reader is not None:
+            self._reader.join(timeout=1.0)
+        self._reader = None
+
+
 # ── Settings ─────────────────────────────────────────────────────────
 
 SETTINGS_FILE = os.path.join(decky.DECKY_PLUGIN_SETTINGS_DIR, "settings.json")
@@ -70,6 +295,49 @@ def _load_settings() -> dict[str, Any]:
     except (json.JSONDecodeError, OSError) as exc:
         decky.logger.error(f"Failed to load settings: {exc}")
     return dict(DEFAULT_SETTINGS)
+
+
+# Maps the shared settings.json keys (written by both the Decky UI and the
+# service subprocess' web UI) to the subprocess' environment-variable names.
+_SERVICE_SETTINGS_KEYS: tuple[tuple[str, str], ...] = (
+    ("vision_api_key", "VISION_API_KEY"),
+    ("vision_base_url", "VISION_BASE_URL"),
+    ("vision_ocr_model", "VISION_OCR_MODEL"),
+    ("translate_api_key", "TRANSLATE_API_KEY"),
+    ("translate_base_url", "TRANSLATE_BASE_URL"),
+    ("translate_model", "TRANSLATE_MODEL"),
+)
+
+_settings_mtime_ns: float | None = None
+
+
+def _sync_env_from_settings() -> None:
+    """Mirror settings saved by the service web UI into this process.
+
+    The web UI runs inside the service subprocess and can only change that
+    process' environment, but it persists to the same settings.json we use.
+    Watch the file's mtime so ``get_status`` stays fresh and a subprocess
+    (re)started afterwards inherits the new values.
+    """
+    global _settings_mtime_ns
+    try:
+        mtime = os.stat(SETTINGS_FILE).st_mtime_ns
+    except OSError:
+        return
+    if mtime == _settings_mtime_ns:
+        return
+    try:
+        with open(SETTINGS_FILE, "r", encoding="utf-8") as f:
+            saved = json.load(f)
+    except (OSError, json.JSONDecodeError):
+        return
+    if not isinstance(saved, dict):
+        return
+    _settings_mtime_ns = mtime
+    for file_key, env_key in _SERVICE_SETTINGS_KEYS:
+        value = saved.get(file_key)
+        if isinstance(value, str) and value:
+            os.environ[env_key] = value
 
 
 def _save_settings(settings: dict[str, Any]) -> bool:
@@ -208,6 +476,7 @@ class Plugin:
         _inject_env(settings)
         _ensure_font(settings)
         _ensure_default_config()
+        atexit.register(self._stop_server)
         if settings.get("auto_start", True):
             self._start_server()
             decky.logger.info(
@@ -242,13 +511,11 @@ class Plugin:
                 return  # already running, nothing to do
             self._manager = None  # discard stopped instance
 
-        from retroarch_ai.server_manager import ServerManager
-
         try:
-            mgr = ServerManager()
-            mgr.start()
-            self._manager = mgr
-            decky.logger.info("HTTP server started")
+            proc = _ServiceProcess()
+            proc.start()
+            self._manager = proc
+            decky.logger.info("HTTP server started (system-Python subprocess)")
         except Exception as exc:
             decky.logger.error(f"Failed to start server: {exc}")
             self._manager = None
@@ -292,6 +559,8 @@ class Plugin:
         """
         from retroarch_ai import config as ra_config
 
+        # Reflect changes saved by the service subprocess' web settings page.
+        _sync_env_from_settings()
         running = self._manager is not None and self._manager.running
         port = int(os.environ.get("LISTEN_PORT", 4404))
         has_translate_key = bool(
@@ -394,7 +663,11 @@ class Plugin:
         return await self.get_status()
 
     async def get_logs(self, lines: int = 50) -> list[str]:
-        """Return recent log lines from the ring buffer."""
-        from retroarch_ai.server_manager import get_recent_logs
+        """Return recent log lines from the ring buffer.
+
+        The service runs in a subprocess; its stdout is pumped into the
+        ``log_buffer`` that lives in this (loader) process.
+        """
+        from retroarch_ai.log_buffer import get_recent_logs
 
         return get_recent_logs(lines)
