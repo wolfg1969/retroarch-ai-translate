@@ -4,8 +4,11 @@ import base64
 import html
 import json
 import os
+import re
 import sys
+from datetime import datetime
 from http.server import BaseHTTPRequestHandler
+from pathlib import Path
 from typing import Any
 from urllib.parse import parse_qs, urlparse
 
@@ -162,6 +165,110 @@ def _parse_restore_payload(raw: bytes) -> tuple[dict[str, str] | None, str | Non
     return updates, None
 
 
+# ── Game config file manager ─────────────────────────────────────────
+
+MAX_CONFIG_BYTES = 1024 * 1024  # 1 MiB per YAML file
+# Conservative whitelist: no path separators, no leading dot, lowercase
+# yaml/yml suffix (load_all() globs lowercase).
+_CONFIG_NAME_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,126}\.ya?ml$")
+
+
+def _config_root() -> Path:
+    """Return the resolved user game-config directory, creating it."""
+    root = config.CONFIG_DIR
+    root.mkdir(parents=True, exist_ok=True)
+    return root.resolve()
+
+
+def _safe_config_path(name: str) -> Path:
+    """Resolve *name* inside CONFIG_DIR or raise ValueError."""
+    if not isinstance(name, str) or not _CONFIG_NAME_RE.fullmatch(name):
+        raise ValueError("文件名不合法（仅允许字母数字、.、_、-，以 .yaml/.yml 结尾）")
+    root = _config_root()
+    target = (root / name).resolve()
+    # Defence in depth against traversal/symlink escapes.
+    if target == root or root not in target.parents:
+        raise ValueError("非法的文件路径")
+    return target
+
+
+def _file_record(path: Path, *, main: bool = False) -> dict[str, Any] | None:
+    try:
+        stat = path.stat()
+    except OSError:
+        return None
+    return {
+        "name": path.name,
+        "size": stat.st_size,
+        "mtime": datetime.fromtimestamp(stat.st_mtime).strftime("%Y-%m-%d %H:%M:%S"),
+        "main": main,
+        "editable": True,
+        "deletable": not main,
+    }
+
+
+def _list_config_files() -> dict[str, Any]:
+    main = _file_record(config.GAME_CONFIG_PATH, main=True)
+    root = _config_root()
+    files = []
+    for ext in ("*.yaml", "*.yml"):
+        files.extend(root.glob(ext))
+    records = [
+        rec
+        for path in sorted(set(files), key=lambda p: p.name.lower())
+        if path.is_file() and (rec := _file_record(path)) is not None
+    ]
+    return {"root": str(root), "main": main, "files": records}
+
+
+def _read_config_file(name: str | None, main: bool) -> str:
+    path = config.GAME_CONFIG_PATH if main else _safe_config_path(name or "")
+    if not path.is_file():
+        raise FileNotFoundError("文件不存在")
+    data = path.read_bytes()
+    if len(data) > MAX_CONFIG_BYTES:
+        raise ValueError("文件过大（上限 1MB）")
+    return data.decode("utf-8")
+
+
+def _validate_yaml_text(content: str) -> None:
+    """Best-effort syntax check (zero-dep fallback parser never raises)."""
+    try:
+        import yaml  # type: ignore
+    except ModuleNotFoundError:
+        return
+    try:
+        list(yaml.safe_load_all(content))
+    except yaml.YAMLError as exc:
+        detail = str(exc).strip().splitlines()
+        raise ValueError(
+            "YAML 语法错误：" + (detail[0] if detail else "无法解析")
+        ) from exc
+
+
+def _write_config_file(name: str | None, content: str, main: bool) -> None:
+    if not isinstance(content, str):
+        raise ValueError("内容必须是文本")
+    encoded = content.encode("utf-8")
+    if len(encoded) > MAX_CONFIG_BYTES:
+        raise ValueError("文件过大（上限 1MB）")
+    _validate_yaml_text(content)
+    path = config.GAME_CONFIG_PATH if main else _safe_config_path(name or "")
+    path.parent.mkdir(parents=True, exist_ok=True)
+    tmp_path = path.with_name(path.name + ".tmp")
+    tmp_path.write_bytes(encoded)
+    tmp_path.replace(path)
+    print(f"[Config] {'main config' if main else path.name} saved", flush=True)
+
+
+def _delete_config_file(name: str) -> None:
+    path = _safe_config_path(name)
+    if not path.is_file():
+        raise FileNotFoundError("文件不存在")
+    path.unlink()
+    print(f"[Config] {name} deleted", flush=True)
+
+
 def _settings_ui(saved: bool = False) -> str:
     settings = _load_service_settings()
     msg = (
@@ -252,7 +359,7 @@ def _settings_ui(saved: bool = False) -> str:
 <div id="log-status" class="muted">正在连接日志…</div>
 <div id="log-view" role="log" aria-live="polite"></div>
 
-<p class="footer"><a href="/">← 返回首页</a></p>
+<p class="footer"><a href="/files">🗂️ 游戏配置文件管理</a> &nbsp;·&nbsp; <a href="/">← 返回首页</a></p>
 <script>
 (() => {{
   const capacity = 1000;
@@ -400,6 +507,244 @@ def _settings_ui(saved: bool = False) -> str:
 </html>"""
 
 
+def _files_ui() -> str:
+    return """<!DOCTYPE html>
+<html lang="zh">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Game Configs — RetroArch AI Translate</title>
+<style>
+  :root { color-scheme: light dark; }
+  body { font-family: system-ui, sans-serif; max-width: 960px; margin: 1.5em auto; padding: 0 1em; }
+  h1 { font-size: 1.3em; }
+  h2 { margin: 1.4em 0 0.5em; font-size: 1.1em; }
+  button { padding:0.45em 0.7em; border:0; border-radius:6px; cursor:pointer; font-size:0.92em; }
+  .muted { color:#888; font-size:0.85em; }
+  table { width:100%; border-collapse:collapse; font-size:0.92em; margin-top:0.5em; }
+  th, td { text-align:left; padding:0.45em 0.5em; border-bottom:1px solid #5553; }
+  th { font-weight:600; color:#888; }
+  td.size { white-space:nowrap; color:#888; font-variant-numeric:tabular-nums; }
+  td.actions { text-align:right; white-space:nowrap; }
+  td.actions button { margin-left:0.35em; }
+  .btn-edit { background:#1565c0; color:#fff; }
+  a.btn-dl { background:#555; color:#fff; text-decoration:none; display:inline-block;
+    padding:0.45em 0.7em; border-radius:6px; font-size:0.92em; margin-left:0.35em; }
+  .btn-del { background:#c62828; color:#fff; }
+  .toolbar { display:flex; flex-wrap:wrap; gap:0.5em; align-items:center; margin:0.8em 0; }
+  .toolbar input[type=text] { flex:1 1 220px; min-width:0; padding:0.5em; font-size:0.95em; }
+  .toolbar input[type=file] { flex:1 1 220px; min-width:0; font-size:0.9em; }
+  #editor { margin-top:1em; border:1px solid #5555; border-radius:8px; padding:0.9em; }
+  #editor-name { font-weight:600; }
+  textarea { width:100%; box-sizing:border-box; min-height:46vh; margin-top:0.6em;
+    font:13px/1.5 ui-monospace, SFMono-Regular, Consolas, monospace; padding:0.6em; }
+  .editor-actions { display:flex; gap:0.5em; flex-wrap:wrap; margin-top:0.6em; }
+  .btn-save { background:#2e7d32; color:#fff; }
+  #status { min-height:1.3em; font-size:0.9em; }
+  .ok { color:#4caf50; } .err { color:#f44336; }
+  .tag { font-size:0.75em; padding:0.1em 0.45em; border-radius:10px; background:#1565c033;
+    color:#1565c0; margin-left:0.4em; }
+  a { color:#888; }
+</style>
+</head>
+<body>
+<h1>🗂️ 游戏配置文件管理</h1>
+<p class="muted">
+  管理用户配置目录中的 YAML 游戏配置（<span id="root-path">…</span>）。
+  保存后<b>立即生效</b>，无需重启服务。文件名仅允许字母数字、<code>.</code>、<code>_</code>、<code>-</code>，
+  扩展名 <code>.yaml/.yml</code>，单个文件上限 1MB。
+</p>
+<div id="status"></div>
+
+<h2>主配置</h2>
+<table><thead><tr><th>文件</th><th>大小</th><th>修改时间</th><th></th></tr></thead>
+<tbody id="main-row"><tr><td colspan="4" class="muted">加载中…</td></tr></tbody></table>
+
+<h2>用户配置文件</h2>
+<table><thead><tr><th>文件</th><th>大小</th><th>修改时间</th><th></th></tr></thead>
+<tbody id="file-rows"><tr><td colspan="4" class="muted">加载中…</td></tr></tbody></table>
+
+<div class="toolbar">
+  <input id="new-name" type="text" placeholder="新文件名，例如 gba__mygame.yaml">
+  <button class="btn-edit" id="btn-new" type="button">＋ 新建</button>
+</div>
+<div class="toolbar">
+  <input id="upload-file" type="file" accept=".yaml,.yml,application/yaml,text/yaml">
+  <button class="btn-save" id="btn-upload" type="button">⬆️ 上传</button>
+</div>
+
+<div id="editor" hidden>
+  <div><span id="editor-name"></span><span id="editor-tag" class="tag" hidden>主配置</span></div>
+  <textarea id="editor-content" spellcheck="false"></textarea>
+  <div class="editor-actions">
+    <button class="btn-save" id="btn-save" type="button">💾 保存</button>
+    <button class="btn-del" id="btn-delete" type="button" hidden>🗑 删除</button>
+    <button id="btn-cancel" type="button">取消</button>
+  </div>
+</div>
+
+<p style="text-align:center;margin-top:1.5em">
+  <a href="/settings">← 返回设置</a> · <a href="/">返回首页</a>
+</p>
+<script>
+(() => {
+  const $ = id => document.getElementById(id);
+  const statusEl = $("status");
+  let editing = null;  // {name, main}
+
+  function status(msg, ok = true) {
+    statusEl.textContent = msg;
+    statusEl.className = ok ? "ok" : "err";
+  }
+  function fmtSize(n) {
+    if (n < 1024) return n + " B";
+    if (n < 1024 * 1024) return (n / 1024).toFixed(1) + " KB";
+    return (n / 1024 / 1024).toFixed(2) + " MB";
+  }
+  function esc(s) {
+    return String(s).replace(/[&<>"']/g, c =>
+      ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" }[c]));
+  }
+
+  async function api(path, options) {
+    const resp = await fetch(path, Object.assign({ cache: "no-store" }, options));
+    return resp.json();
+  }
+
+  function rowHtml(rec) {
+    const dl = rec.main
+      ? `/files/download?main=1`
+      : `/files/download?name=${encodeURIComponent(rec.name)}`;
+    return `<tr>
+      <td>${esc(rec.name)}${rec.main ? '<span class="tag">主配置</span>' : ""}</td>
+      <td class="size">${fmtSize(rec.size)}</td>
+      <td class="size">${esc(rec.mtime)}</td>
+      <td class="actions">
+        <button class="btn-edit" data-action="edit" data-name="${esc(rec.name)}" ${rec.main ? 'data-main="1"' : ""}>编辑</button>
+        <a class="btn-dl" href="${dl}" download>下载</a>
+        ${rec.deletable ? `<button class="btn-del" data-action="delete" data-name="${esc(rec.name)}">删除</button>` : ""}
+      </td></tr>`;
+  }
+
+  async function refresh() {
+    try {
+      const data = await api("/files/list");
+      if (data.error) { status(data.error, false); return; }
+      $("root-path").textContent = data.root;
+      $("main-row").innerHTML = data.main ? rowHtml(data.main)
+        : '<tr><td colspan="4" class="muted">主配置文件不存在</td></tr>';
+      $("file-rows").innerHTML = data.files.length
+        ? data.files.map(rowHtml).join("")
+        : '<tr><td colspan="4" class="muted">暂无用户配置文件</td></tr>';
+    } catch (e) { status("列表加载失败：" + e, false); }
+  }
+
+  async function openEditor(name, main) {
+    try {
+      const qs = main ? "?main=1" : `?name=${encodeURIComponent(name)}`;
+      const data = await api("/files/get" + qs);
+      if (data.error) { status(data.error, false); return; }
+      editing = { name: data.name, main: !!main };
+      $("editor-name").textContent = data.name;
+      $("editor-tag").hidden = !main;
+      $("btn-delete").hidden = main;
+      $("editor-content").value = data.content;
+      $("editor").hidden = false;
+      $("editor").scrollIntoView({ behavior: "smooth" });
+    } catch (e) { status("文件读取失败：" + e, false); }
+  }
+
+  function closeEditor() {
+    editing = null;
+    $("editor").hidden = true;
+    $("editor-content").value = "";
+  }
+
+  async function saveEditor() {
+    if (!editing) return;
+    const content = $("editor-content").value;
+    if (new Blob([content]).size > 1024 * 1024) { status("文件过大（上限 1MB）", false); return; }
+    const payload = { content, main: editing.main };
+    if (!editing.main) payload.name = editing.name;
+    $("btn-save").disabled = true;
+    try {
+      const data = await api("/files/save", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify(payload),
+      });
+      if (data.success) { status("✅ 已保存并生效"); closeEditor(); refresh(); }
+      else status(data.error || "保存失败", false);
+    } catch (e) { status("保存失败：" + e, false); }
+    finally { $("btn-save").disabled = false; }
+  }
+
+  async function deleteFile(name) {
+    if (!window.confirm(`确定删除 ${name}？此操作不可恢复。`)) return;
+    const data = await api("/files/delete", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ name }),
+    });
+    if (data.success) { status("✅ 已删除 " + name); if (editing && editing.name === name) closeEditor(); refresh(); }
+    else status(data.error || "删除失败", false);
+  }
+
+  async function upload() {
+    const input = $("upload-file");
+    const file = input.files && input.files[0];
+    if (!file) { status("请先选择 .yaml 文件", false); return; }
+    if (file.size > 1024 * 1024) { status("文件过大（上限 1MB）", false); return; }
+    const name = file.name.split(/[\\\\/]/).pop();
+    let exists = false;
+    try {
+      const list = await api("/files/list");
+      exists = (list.files || []).some(rec => rec.name === name);
+    } catch (e) { /* proceed without overwrite check */ }
+    if (exists && !window.confirm(`${name} 已存在，确定覆盖？`)) return;
+    try {
+      const resp = await fetch(
+        `/files/upload?name=${encodeURIComponent(name)}&overwrite=${exists ? 1 : 0}`,
+        { method: "POST", headers: { "Content-Type": "text/plain;charset=utf-8" }, body: await file.text() }
+      );
+      const data = await resp.json();
+      if (data.success) { status("✅ 已上传 " + name); input.value = ""; refresh(); }
+      else status(data.error || "上传失败", false);
+    } catch (e) { status("上传失败：" + e, false); }
+  }
+
+  document.addEventListener("click", (ev) => {
+    const btn = ev.target.closest("button[data-action]");
+    if (!btn) return;
+    const name = btn.dataset.name || "";
+    if (btn.dataset.action === "edit") openEditor(name, btn.dataset.main === "1");
+    if (btn.dataset.action === "delete") deleteFile(name);
+  });
+  $("btn-new").addEventListener("click", () => {
+    const name = $("new-name").value.trim();
+    if (!/^[A-Za-z0-9][A-Za-z0-9._-]{0,126}\\.ya?ml$/.test(name)) {
+      status("文件名不合法（字母数字开头，.yaml/.yml 结尾）", false); return;
+    }
+    editing = { name, main: false };
+    $("editor-name").textContent = name;
+    $("editor-tag").hidden = true;
+    $("btn-delete").hidden = true;
+    $("editor-content").value = "";
+    $("editor").hidden = false;
+    $("editor").scrollIntoView({ behavior: "smooth" });
+    $("editor-content").focus();
+  });
+  $("btn-upload").addEventListener("click", upload);
+  $("btn-save").addEventListener("click", saveEditor);
+  $("btn-cancel").addEventListener("click", closeEditor);
+  $("btn-delete").addEventListener("click", () => { if (editing) deleteFile(editing.name); });
+  refresh();
+})();
+</script>
+</body>
+</html>"""
+
+
 def _web_ui(current_id: str, client_ip: str = "") -> str:
     configs = game_config.load_all()
     options = []
@@ -451,6 +796,8 @@ def _web_ui(current_id: str, client_ip: str = "") -> str:
 </p>
 	<p style="text-align:center;margin-top:1em">
 	  <a href="/settings" style="color:#888">⚙️ API 设置</a>
+	  &nbsp;·&nbsp;
+	  <a href="/files" style="color:#888">🗂️ 配置文件</a>
 	</p>
 </body>
 </html>"""
@@ -512,6 +859,41 @@ class TranslationHandler(BaseHTTPRequestHandler):
                 body,
                 "application/json; charset=utf-8",
             )
+        elif parsed.path == "/files":
+            html_response(self, _files_ui())
+        elif parsed.path == "/files/list":
+            try:
+                json_response(self, _list_config_files(), log_payload=False)
+            except Exception as exc:
+                json_response(
+                    self, {"error": f"配置列表读取失败：{exc}"}, log_payload=False
+                )
+        elif parsed.path == "/files/get":
+            params = parse_qs(parsed.query)
+            main = params.get("main", [""])[0] in ("1", "true", "yes")
+            name = params.get("name", [""])[0]
+            try:
+                content = _read_config_file(name, main)
+                json_response(
+                    self,
+                    {"name": config.GAME_CONFIG_PATH.name if main else name,
+                     "content": content},
+                    log_payload=False,
+                )
+            except (OSError, ValueError) as exc:
+                json_response(self, {"error": str(exc)}, log_payload=False)
+        elif parsed.path == "/files/download":
+            params = parse_qs(parsed.query)
+            main = params.get("main", [""])[0] in ("1", "true", "yes")
+            name = params.get("name", [""])[0]
+            try:
+                content = _read_config_file(name, main).encode("utf-8")
+                filename = config.GAME_CONFIG_PATH.name if main else name
+                attachment_response(
+                    self, filename, content, "application/yaml; charset=utf-8"
+                )
+            except (OSError, ValueError) as exc:
+                json_response(self, {"error": str(exc)}, log_payload=False)
         elif parsed.path == "/logs":
             try:
                 from .log_buffer import LOG_CAPACITY, snapshot_logs
@@ -557,6 +939,80 @@ class TranslationHandler(BaseHTTPRequestHandler):
 
     def do_POST(self) -> None:
         parsed = urlparse(self.path)
+
+        # ── Game config file manager ──
+        if parsed.path in ("/files/save", "/files/delete"):
+            try:
+                length = int(self.headers.get("Content-Length", "0"))
+            except (TypeError, ValueError):
+                length = 0
+            if length <= 0 or length > MAX_CONFIG_BYTES + 64 * 1024:
+                json_response(
+                    self, {"success": False, "error": "请求内容缺失或过大"},
+                    log_payload=False,
+                )
+                return
+            try:
+                payload = json.loads(self.rfile.read(length).decode("utf-8"))
+                if not isinstance(payload, dict):
+                    raise ValueError("请求必须是 JSON 对象")
+            except (UnicodeDecodeError, json.JSONDecodeError, ValueError) as exc:
+                json_response(
+                    self, {"success": False, "error": f"无效的请求：{exc}"},
+                    log_payload=False,
+                )
+                return
+
+            try:
+                if parsed.path == "/files/save":
+                    main = bool(payload.get("main"))
+                    _write_config_file(
+                        payload.get("name"), str(payload.get("content", "")), main
+                    )
+                else:
+                    name = payload.get("name")
+                    if not isinstance(name, str):
+                        raise ValueError("缺少文件名")
+                    _delete_config_file(name)
+                json_response(self, {"success": True}, log_payload=False)
+            except (OSError, ValueError) as exc:
+                json_response(
+                    self, {"success": False, "error": str(exc)}, log_payload=False
+                )
+            return
+
+        if parsed.path == "/files/upload":
+            params = parse_qs(parsed.query)
+            name = params.get("name", [""])[0]
+            overwrite = params.get("overwrite", [""])[0] in ("1", "true", "yes")
+            try:
+                length = int(self.headers.get("Content-Length", "0"))
+            except (TypeError, ValueError):
+                length = 0
+            if length <= 0:
+                json_response(
+                    self, {"success": False, "error": "缺少文件内容"},
+                    log_payload=False,
+                )
+                return
+            if length > MAX_CONFIG_BYTES:
+                json_response(
+                    self, {"success": False, "error": "文件过大（上限 1MB）"},
+                    log_payload=False,
+                )
+                return
+            try:
+                target = _safe_config_path(name)
+                if target.exists() and not overwrite:
+                    raise ValueError("文件已存在（需要覆盖确认）")
+                content = self.rfile.read(length).decode("utf-8")
+                _write_config_file(name, content, False)
+                json_response(self, {"success": True}, log_payload=False)
+            except (OSError, ValueError) as exc:
+                json_response(
+                    self, {"success": False, "error": str(exc)}, log_payload=False
+                )
+            return
 
         # ── /settings — save API settings ──
         if parsed.path == "/settings":

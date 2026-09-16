@@ -54,7 +54,7 @@ PNG base64 → LRU cache check → Vision LLM OCR → MT translate → JSON resp
 | `src/retroarch_translate.py` | Entry point — loads configs, starts server |
 | `src/config.py` | All env-var-based config constants |
 | `src/game_config.py` | YAML loader, per-IP game tracking, game resolution |
-| `src/http_server.py` | HTTP endpoints: `/`, `/settings`, `/settings/backup` (GET download), `/settings/restore` (POST JSON upload), `/set-game`, AI translate |
+| `src/http_server.py` | HTTP endpoints: `/`, `/settings`, `/settings/backup` (GET download), `/settings/restore` (POST JSON upload), `/files` (game-config manager UI) + `/files/{list,get,download,save,delete,upload}` JSON API, `/set-game`, AI translate |
 | `src/ocr.py` | Vision LLM OCR (SiliconFlow-compatible API) |
 | `src/translate.py` | MT (paid model or free Hunyuan-MT-7B fallback) |
 | `src/overlay.py` | Pillow-based text overlay with speaker detection |
@@ -89,6 +89,18 @@ Mode logic is encapsulated in `game_config.py` — `get_game_for_ip()` and `set_
 3. `_default` fallback in `.device_games.json`
 
 In single-device mode, tiers 1 and 3 are identical → collapses to `_default || label_autodetect`.
+
+## Web game-config file manager
+
+`/files` manages YAML configs in `CONFIG_DIR` plus the single `GAME_CONFIG_PATH`
+file ("main", editable but not deletable). Security is strict because the
+service binds 0.0.0.0 without auth in Decky mode: filenames must match
+`^[A-Za-z0-9][A-Za-z0-9._-]{0,126}\.ya?ml$`, every resolved path must stay
+inside the config dir (`Path.resolve()` parent check), only `*.yaml/*.yml`
+are listed (`.device_games.json` stays hidden), content is UTF-8 capped at
+1 MiB, and PyYAML (when present) validates syntax before atomic
+tmp-file-and-replace writes. `load_all()` keys its cache on file mtimes, so
+saved/uploads take effect immediately without restarting the service.
 
 ## Vendored py_modules rule
 
