@@ -52,6 +52,21 @@ def html_response(handler: BaseHTTPRequestHandler, html: str) -> None:
     handler.wfile.write(body)
 
 
+def attachment_response(
+    handler: BaseHTTPRequestHandler,
+    filename: str,
+    body: bytes,
+    content_type: str = "application/octet-stream",
+) -> None:
+    handler.send_response(200)
+    handler.send_header("Content-Type", content_type)
+    handler.send_header("Content-Disposition", f'attachment; filename="{filename}"')
+    handler.send_header("Content-Length", str(len(body)))
+    handler.send_header("Cache-Control", "no-store")
+    handler.end_headers()
+    handler.wfile.write(body)
+
+
 SETTINGS_DEFAULTS = {
     "vision_api_key": "",
     "vision_base_url": "https://api.siliconflow.cn/v1",
@@ -86,7 +101,65 @@ def _load_service_settings() -> dict[str, Any]:
 def _save_service_settings(data: dict[str, Any]) -> None:
     path = config.SERVICE_SETTINGS_PATH
     path.parent.mkdir(parents=True, exist_ok=True)
-    path.write_text(json.dumps(data, ensure_ascii=False, indent=2))
+    # Atomic replace: both the service subprocess and the Decky loader
+    # process persist this same file.
+    tmp_path = path.with_name(path.name + ".tmp")
+    tmp_path.write_text(json.dumps(data, ensure_ascii=False, indent=2))
+    tmp_path.replace(path)
+
+
+def _apply_service_settings(data: dict[str, Any]) -> None:
+    """Push persisted settings into the live env/config of this process."""
+    for key in SETTINGS_DEFAULTS:
+        val = data.get(key, "")
+        if val:
+            os.environ[key.upper()] = val
+            setattr(config, key.upper(), val)
+
+
+# ── Settings backup / restore ────────────────────────────────────────
+
+SETTINGS_BACKUP_KIND = "retroarch-ai-translate-settings"
+SETTINGS_BACKUP_VERSION = 1
+MAX_RESTORE_BYTES = 256 * 1024
+
+
+def _build_settings_backup() -> dict[str, Any]:
+    """Snapshot the effective service settings for download."""
+    from datetime import datetime, timezone
+
+    settings = _load_service_settings()
+    return {
+        "_kind": SETTINGS_BACKUP_KIND,
+        "version": SETTINGS_BACKUP_VERSION,
+        "exported_at": datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"),
+        "settings": {
+            key: str(settings.get(key, "")) for key in SETTINGS_DEFAULTS
+        },
+    }
+
+
+def _parse_restore_payload(raw: bytes) -> tuple[dict[str, str] | None, str | None]:
+    """Validate an uploaded backup; returns (updates, error_message)."""
+    try:
+        obj = json.loads(raw.decode("utf-8"))
+    except (UnicodeDecodeError, json.JSONDecodeError):
+        return None, "文件不是有效的 JSON"
+    if not isinstance(obj, dict):
+        return None, "备份内容必须是 JSON 对象"
+    # Accept both the wrapped backup format and a flat settings object.
+    candidate = obj.get("settings") if isinstance(obj.get("settings"), dict) else obj
+    updates: dict[str, str] = {}
+    for key in SETTINGS_DEFAULTS:
+        if key not in candidate:
+            continue
+        value = candidate[key]
+        if not isinstance(value, str):
+            return None, f"设置项 {key} 必须是字符串"
+        updates[key] = value.strip()
+    if not updates:
+        return None, "备份中没有可恢复的设置项"
+    return updates, None
 
 
 def _settings_ui(saved: bool = False) -> str:
@@ -122,6 +195,12 @@ def _settings_ui(saved: bool = False) -> str:
   .primary {{ width:100%; margin-top:1.2em; font-size:1.05em; background:#388e3c; color:#fff; }}
   .saved {{ color:#4caf50; text-align:center; }}
   .muted {{ color:#888; font-size:0.85em; }}
+  .backup-bar {{ display:flex; flex-wrap:wrap; gap:0.6em; align-items:center; margin:0.7em 0; }}
+  .backup-bar .button {{ display:inline-block; padding:0.55em 0.8em; border-radius:6px;
+    background:#555; color:#fff; text-decoration:none; font-size:0.95em; }}
+  .backup-bar input[type=file] {{ flex:1 1 200px; min-width:0; font-size:0.9em; }}
+  .backup-bar button {{ background:#1565c0; color:#fff; }}
+  #backup-status {{ min-height:1.3em; }}
   .log-toolbar {{ display:flex; flex-wrap:wrap; gap:0.5em; align-items:center; margin:0.7em 0; }}
   .log-toolbar button {{ background:#555; color:#fff; }}
   .log-filter {{ flex:1 1 220px; min-width:0; }}
@@ -147,6 +226,18 @@ def _settings_ui(saved: bool = False) -> str:
   {row("Translate Model", "translate_model")}
   <button class="primary" type="submit">💾 保存设置</button>
 </form>
+
+<h2>💾 备份与恢复</h2>
+<p class="muted">
+  备份只包含上述 6 项 API 设置（含密钥，为<b>明文 JSON</b>，请妥善保管），不包含游戏选择与自定义游戏配置。
+  恢复会立即覆盖对应设置并生效（Decky 面板约 3 秒内同步）。
+</p>
+<div class="backup-bar">
+  <a class="button" href="/settings/backup" download>⬇️ 下载当前设置备份</a>
+  <input id="backup-file" type="file" accept="application/json,.json">
+  <button id="backup-restore" type="button">⬆️ 恢复设置</button>
+</div>
+<div id="backup-status" class="muted"></div>
 
 <h2>📋 服务日志</h2>
 <p class="muted">最多保留最近 1000 行；页面默认实时增量刷新。</p>
@@ -263,6 +354,43 @@ def _settings_ui(saved: bool = False) -> str:
     link.click();
     URL.revokeObjectURL(url);
   }});
+  document.getElementById("backup-restore").addEventListener("click", async () => {{
+    const input = document.getElementById("backup-file");
+    const statusEl = document.getElementById("backup-status");
+    const file = input.files && input.files[0];
+    if (!file) {{
+      statusEl.style.color = "#f44336";
+      statusEl.textContent = "请先选择备份文件（.json）";
+      return;
+    }}
+    if (file.size > 256 * 1024) {{
+      statusEl.style.color = "#f44336";
+      statusEl.textContent = "备份文件过大（上限 256KB）";
+      return;
+    }}
+    if (!window.confirm("恢复将立即覆盖当前 API 设置并生效，确定继续？")) return;
+    statusEl.style.color = "";
+    statusEl.textContent = "正在恢复…";
+    try {{
+      const response = await fetch("/settings/restore", {{
+        method: "POST",
+        headers: {{ "Content-Type": "application/json" }},
+        body: await file.text(),
+      }});
+      const data = await response.json();
+      if (data.success) {{
+        statusEl.style.color = "#4caf50";
+        statusEl.textContent = "✅ 恢复成功，设置已生效";
+        setTimeout(() => location.reload(), 1000);
+      }} else {{
+        statusEl.style.color = "#f44336";
+        statusEl.textContent = "❌ " + (data.error || "恢复失败");
+      }}
+    }} catch (error) {{
+      statusEl.style.color = "#f44336";
+      statusEl.textContent = "❌ 恢复失败：" + String(error);
+    }}
+  }});
   document.addEventListener("visibilitychange", () => {{ if (!document.hidden) loadLogs(false); }});
   loadLogs(true);
   setInterval(() => loadLogs(false), 2000);
@@ -372,6 +500,18 @@ class TranslationHandler(BaseHTTPRequestHandler):
             html_response(self, _web_ui(current_id, client_ip))
         elif parsed.path == "/settings":
             html_response(self, _settings_ui())
+        elif parsed.path == "/settings/backup":
+            from datetime import datetime
+
+            backup = _build_settings_backup()
+            stamp = datetime.now().strftime("%Y%m%d-%H%M%S")
+            body = json.dumps(backup, ensure_ascii=False, indent=2).encode("utf-8")
+            attachment_response(
+                self,
+                f"retroarch-ai-settings-{stamp}.json",
+                body,
+                "application/json; charset=utf-8",
+            )
         elif parsed.path == "/logs":
             try:
                 from .log_buffer import LOG_CAPACITY, snapshot_logs
@@ -431,12 +571,46 @@ class TranslationHandler(BaseHTTPRequestHandler):
             # Apply to both os.environ and config globals so the running
             # service picks up changes immediately (config vars are read
             # once at import time, not re-read from os.environ per request).
-            for key in SETTINGS_DEFAULTS:
-                val = data.get(key, "")
-                if val:
-                    os.environ[key.upper()] = val
-                    setattr(config, key.upper(), val)
+            _apply_service_settings(data)
             html_response(self, _settings_ui(saved=True))
+            return
+
+        # ── /settings/restore — upload a backup JSON file ──
+        if parsed.path == "/settings/restore":
+            try:
+                length = int(self.headers.get("Content-Length", "0"))
+            except (TypeError, ValueError):
+                length = 0
+            if length <= 0:
+                json_response(
+                    self,
+                    {"success": False, "error": "缺少备份文件内容"},
+                    log_payload=False,
+                )
+                return
+            if length > MAX_RESTORE_BYTES:
+                json_response(
+                    self,
+                    {"success": False, "error": "备份文件过大（上限 256KB）"},
+                    log_payload=False,
+                )
+                return
+            updates, error = _parse_restore_payload(self.rfile.read(length))
+            if error is not None:
+                json_response(
+                    self, {"success": False, "error": error}, log_payload=False
+                )
+                return
+            data = _load_service_settings()
+            data.update(updates)
+            _save_service_settings(data)
+            _apply_service_settings(data)
+            print(
+                "[Settings] Restored settings from backup: "
+                + ", ".join(sorted(updates)),
+                flush=True,
+            )
+            json_response(self, {"success": True}, log_payload=False)
             return
 
         # ── /set-game — switch current game for this device ──

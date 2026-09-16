@@ -54,7 +54,7 @@ PNG base64 → LRU cache check → Vision LLM OCR → MT translate → JSON resp
 | `src/retroarch_translate.py` | Entry point — loads configs, starts server |
 | `src/config.py` | All env-var-based config constants |
 | `src/game_config.py` | YAML loader, per-IP game tracking, game resolution |
-| `src/http_server.py` | HTTP endpoints: `/`, `/settings`, `/set-game`, AI translate |
+| `src/http_server.py` | HTTP endpoints: `/`, `/settings`, `/settings/backup` (GET download), `/settings/restore` (POST JSON upload), `/set-game`, AI translate |
 | `src/ocr.py` | Vision LLM OCR (SiliconFlow-compatible API) |
 | `src/translate.py` | MT (paid model or free Hunyuan-MT-7B fallback) |
 | `src/overlay.py` | Pillow-based text overlay with speaker detection |

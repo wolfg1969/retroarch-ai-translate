@@ -238,5 +238,148 @@ class HttpHtmlEscapingTests(unittest.TestCase):
         self.assertIn('document.createElement("textarea")', page)
 
 
+class SettingsBackupRestoreTests(unittest.TestCase):
+    def _get_handler(self, path: str):
+        handler = object.__new__(http_server.TranslationHandler)
+        handler.path = path
+        handler.headers = _Headers(0)
+        handler.rfile = io.BytesIO(b"")
+        handler.client_address = ("192.0.2.10", 12345)
+        return handler
+
+    def _post_handler(self, body: bytes, path: str = "/settings/restore"):
+        handler = object.__new__(http_server.TranslationHandler)
+        handler.path = path
+        handler.headers = _Headers(len(body))
+        handler.rfile = io.BytesIO(body)
+        handler.client_address = ("192.0.2.10", 12345)
+        return handler
+
+    def _sample_settings(self) -> dict:
+        return {key: f"val-{key}" for key in http_server.SETTINGS_DEFAULTS}
+
+    def test_build_backup_payload(self):
+        with patch.object(
+            http_server, "_load_service_settings", return_value=self._sample_settings()
+        ):
+            backup = http_server._build_settings_backup()
+        self.assertEqual(backup["_kind"], http_server.SETTINGS_BACKUP_KIND)
+        self.assertEqual(backup["version"], http_server.SETTINGS_BACKUP_VERSION)
+        self.assertIn("exported_at", backup)
+        self.assertEqual(set(backup["settings"]), set(http_server.SETTINGS_DEFAULTS))
+        self.assertEqual(
+            backup["settings"]["vision_ocr_model"], "val-vision_ocr_model"
+        )
+
+    def test_backup_route_sends_json_attachment(self):
+        with (
+            patch.object(
+                http_server, "_load_service_settings", return_value=self._sample_settings()
+            ),
+            patch.object(http_server, "attachment_response") as respond,
+        ):
+            self._get_handler("/settings/backup").do_GET()
+        respond.assert_called_once()
+        args = respond.call_args.args
+        self.assertRegex(args[1], r"retroarch-ai-settings-\d{8}-\d{6}\.json")
+        payload = json.loads(args[2])
+        self.assertEqual(payload["_kind"], http_server.SETTINGS_BACKUP_KIND)
+        self.assertIn("application/json", args[3])
+
+    def test_settings_page_contains_backup_controls(self):
+        with patch.object(http_server, "_load_service_settings", return_value={}):
+            page = http_server._settings_ui()
+        self.assertIn("/settings/backup", page)
+        self.assertIn('id="backup-restore"', page)
+        self.assertIn('id="backup-file"', page)
+
+    def test_parse_accepts_wrapped_and_flat_backups(self):
+        wrapped = json.dumps(
+            {
+                "_kind": http_server.SETTINGS_BACKUP_KIND,
+                "version": 1,
+                "settings": {"vision_ocr_model": "  m/new  "},
+            }
+        ).encode("utf-8")
+        updates, error = http_server._parse_restore_payload(wrapped)
+        self.assertIsNone(error)
+        self.assertEqual(updates, {"vision_ocr_model": "m/new"})
+
+        flat = json.dumps(
+            {"translate_model": "t/x", "unrelated": "ignored"}
+        ).encode("utf-8")
+        updates, error = http_server._parse_restore_payload(flat)
+        self.assertIsNone(error)
+        self.assertEqual(updates, {"translate_model": "t/x"})
+
+    def test_parse_rejects_invalid_backups(self):
+        cases = (
+            b"{not json",
+            b"[1,2,3]",
+            json.dumps({"settings": "nope"}).encode(),
+            json.dumps({"vision_ocr_model": 123}).encode(),
+            json.dumps({"unknown_key": "x"}).encode(),
+        )
+        for raw in cases:
+            with self.subTest(raw=raw):
+                updates, error = http_server._parse_restore_payload(raw)
+                self.assertIsNone(updates)
+                self.assertIsInstance(error, str)
+
+    def test_restore_route_merges_applies_and_replies_success(self):
+        current = {key: "" for key in http_server.SETTINGS_DEFAULTS}
+        payload = json.dumps(
+            {
+                "_kind": http_server.SETTINGS_BACKUP_KIND,
+                "settings": {
+                    "vision_api_key": "sk-restored-123456",
+                    "vision_ocr_model": "m/new",
+                    "unknown_key": "must-be-ignored",
+                },
+            }
+        ).encode("utf-8")
+        with (
+            patch.object(
+                http_server, "_load_service_settings", return_value=current
+            ) as load,
+            patch.object(http_server, "_save_service_settings") as save,
+            patch.object(http_server, "_apply_service_settings") as apply,
+            patch.object(http_server, "json_response") as respond,
+        ):
+            self._post_handler(payload).do_POST()
+        load.assert_called_once()
+        saved = save.call_args.args[0]
+        self.assertEqual(saved["vision_api_key"], "sk-restored-123456")
+        self.assertEqual(saved["vision_ocr_model"], "m/new")
+        self.assertNotIn("unknown_key", saved)
+        apply.assert_called_once_with(saved)
+        self.assertTrue(respond.call_args.args[1]["success"])
+
+    def test_restore_route_rejects_empty_and_oversized_bodies(self):
+        with patch.object(http_server, "json_response") as respond:
+            self._post_handler(b"").do_POST()
+            self.assertFalse(respond.call_args.args[1]["success"])
+
+        big = b"x" * (http_server.MAX_RESTORE_BYTES + 1)
+        with (
+            patch.object(http_server, "json_response") as respond,
+            patch.object(http_server, "_save_service_settings") as save,
+        ):
+            self._post_handler(big).do_POST()
+            self.assertFalse(respond.call_args.args[1]["success"])
+            save.assert_not_called()
+
+    def test_restore_route_rejects_bad_json(self):
+        with (
+            patch.object(http_server, "json_response") as respond,
+            patch.object(http_server, "_save_service_settings") as save,
+        ):
+            self._post_handler(b"{not json").do_POST()
+            data = respond.call_args.args[1]
+            self.assertFalse(data["success"])
+            self.assertIn("JSON", data["error"])
+            save.assert_not_called()
+
+
 if __name__ == "__main__":
     unittest.main()
