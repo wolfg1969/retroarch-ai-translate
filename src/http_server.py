@@ -508,7 +508,8 @@ def _settings_ui(saved: bool = False) -> str:
 
 
 def _files_ui() -> str:
-    return """<!DOCTYPE html>
+    # Raw string: JS regex backslashes are passed through verbatim.
+    return r"""<!DOCTYPE html>
 <html lang="zh">
 <head>
 <meta charset="utf-8">
@@ -536,8 +537,40 @@ def _files_ui() -> str:
   .toolbar input[type=file] { flex:1 1 220px; min-width:0; font-size:0.9em; }
   #editor { margin-top:1em; border:1px solid #5555; border-radius:8px; padding:0.9em; }
   #editor-name { font-weight:600; }
-  textarea { width:100%; box-sizing:border-box; min-height:46vh; margin-top:0.6em;
-    font:13px/1.5 ui-monospace, SFMono-Regular, Consolas, monospace; padding:0.6em; }
+  .editor-shell { position:relative; margin-top:0.6em; }
+  .editor-shell pre, .editor-shell textarea {
+    margin:0; box-sizing:border-box; width:100%; min-height:46vh;
+    font:13px/1.55 ui-monospace, SFMono-Regular, Consolas, monospace;
+    padding:0.6em; white-space:pre-wrap; word-break:break-word; tab-size:2;
+    border-radius:6px;
+  }
+  .editor-shell pre {
+    position:absolute; inset:0; overflow:hidden; pointer-events:none;
+    border:1px solid transparent; z-index:0;
+  }
+  .editor-shell textarea {
+    position:relative; z-index:1; color:transparent; background:transparent;
+    caret-color:var(--y-key); border:1px solid #5555; resize:vertical;
+  }
+  .editor-shell textarea::selection { background:#1565c033; }
+  :root {
+    --y-key:#1565c0; --y-string:#2e7d32; --y-number:#b26a00; --y-bool:#6a1b9a;
+    --y-comment:#8a8a8a; --y-doc:#c62828; --y-punct:#8a8a8a; --y-anchor:#00838f;
+  }
+  @media (prefers-color-scheme: dark) {
+    :root {
+      --y-key:#82b1ff; --y-string:#b9f6ca; --y-number:#ffd54f; --y-bool:#ea80fc;
+      --y-comment:#7d7d7d; --y-doc:#ef9a9a; --y-punct:#888; --y-anchor:#80deea;
+    }
+  }
+  .y-key { color:var(--y-key); }
+  .y-string { color:var(--y-string); }
+  .y-number { color:var(--y-number); }
+  .y-bool { color:var(--y-bool); }
+  .y-comment { color:var(--y-comment); font-style:italic; }
+  .y-doc { color:var(--y-doc); font-weight:600; }
+  .y-punct { color:var(--y-punct); }
+  .y-anchor { color:var(--y-anchor); }
   .editor-actions { display:flex; gap:0.5em; flex-wrap:wrap; margin-top:0.6em; }
   .btn-save { background:#2e7d32; color:#fff; }
   #status { min-height:1.3em; font-size:0.9em; }
@@ -575,7 +608,11 @@ def _files_ui() -> str:
 
 <div id="editor" hidden>
   <div><span id="editor-name"></span><span id="editor-tag" class="tag" hidden>主配置</span></div>
-  <textarea id="editor-content" spellcheck="false"></textarea>
+  <div class="editor-shell">
+    <pre id="hl" aria-hidden="true"></pre>
+    <textarea id="editor-content" spellcheck="false" wrap="soft"
+      autocapitalize="off" autocomplete="off" autocorrect="off"></textarea>
+  </div>
   <div class="editor-actions">
     <button class="btn-save" id="btn-save" type="button">💾 保存</button>
     <button class="btn-del" id="btn-delete" type="button" hidden>🗑 删除</button>
@@ -605,6 +642,108 @@ def _files_ui() -> str:
     return String(s).replace(/[&<>"']/g, c =>
       ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" }[c]));
   }
+
+  // <yaml-highlighter>
+  // Minimal single-line YAML tokenizer rendered on a <pre> overlay under
+  // the transparent textarea (no external dependencies, works offline).
+  function hlScalar(token) {
+    if (token === "-") return `<span class="y-punct">${esc(token)}</span>`;
+    if (/^(true|false|yes|no|on|off|null|~)$/i.test(token))
+      return `<span class="y-bool">${esc(token)}</span>`;
+    if (/^[-+]?(\.inf|\.nan|\d[\d_]*(\.[\d_]*)?([eE][-+]?\d+)?)$/.test(token))
+      return `<span class="y-number">${esc(token)}</span>`;
+    if (/^[|>][+-]?$/.test(token))
+      return `<span class="y-punct">${esc(token)}</span>`;
+    return esc(token);
+  }
+
+  function hlValue(v) {
+    let out = "", i = 0;
+    const span = (cls, t) => out += `<span class="${cls}">${esc(t)}</span>`;
+    while (i < v.length) {
+      const c = v[i];
+      if (c === "#" && (i === 0 || /\s/.test(v[i - 1]))) {
+        span("y-comment", v.slice(i));
+        return out;
+      }
+      if (/\s/.test(c)) { out += esc(c); i++; continue; }
+      if (c === '"' || c === "'") {
+        let j = i + 1;
+        if (c === '"') {
+          while (j < v.length) {
+            if (v[j] === "\\") { j += 2; continue; }
+            if (v[j] === '"') { j++; break; }
+            j++;
+          }
+        } else {
+          j = v.indexOf("'", i + 1);
+          j = j === -1 ? v.length : j + 1;
+        }
+        span("y-string", v.slice(i, j));
+        i = j;
+        continue;
+      }
+      if ("[]{},".includes(c)) { span("y-punct", c); i++; continue; }
+      if (c === "&" || c === "*") {
+        let j = i + 1;
+        while (j < v.length && /[^\s,#\[\]{}]/.test(v[j])) j++;
+        span("y-anchor", v.slice(i, j));
+        i = j;
+        continue;
+      }
+      let j = i;
+      while (j < v.length && !/\s/.test(v[j]) && v[j] !== "#" && !"[]{},".includes(v[j])) j++;
+      out += hlScalar(v.slice(i, j));
+      i = j;
+    }
+    return out;
+  }
+
+  function hlLine(raw) {
+    const indent = /^ */.exec(raw)[0];
+    let out = esc(indent);
+    let rest = raw.slice(indent.length);
+    if (rest.startsWith("#"))
+      return out + `<span class="y-comment">${esc(rest)}</span>`;
+    const doc = /^(---|\.\.\.)\s*$/.exec(rest);
+    if (doc) return out + `<span class="y-doc">${esc(doc[1])}</span>`;
+    if (rest === "-") return out + `<span class="y-punct">-</span>`;
+    if (rest.startsWith("- ")) {
+      out += `<span class="y-punct">-</span> `;
+      rest = rest.slice(2);
+    }
+    // Find the mapping colon at this level, honoring quoted keys.
+    let colon = -1, inS = false, inD = false;
+    for (let j = 0; j < rest.length; j++) {
+      const ch = rest[j];
+      if (ch === '"' && !inS) inD = !inD;
+      else if (ch === "'" && !inD) inS = !inS;
+      else if (ch === ":" && !inS && !inD &&
+               (j + 1 === rest.length || /\s/.test(rest[j + 1]))) {
+        colon = j;
+        break;
+      }
+    }
+    if (colon === -1) return out + hlValue(rest);
+    const keyRaw = rest.slice(0, colon);
+    const keyTrim = keyRaw.trimEnd();
+    const keyCls = /^(".*"|'.*')$/.test(keyTrim) ? "y-string" : "y-key";
+    out += `<span class="${keyCls}">${esc(keyTrim)}</span>`;
+    out += esc(keyRaw.slice(keyTrim.length));
+    out += `<span class="y-punct">:</span>`;
+    out += hlValue(rest.slice(colon + 1));
+    return out;
+  }
+
+  function renderHighlight() {
+    const ta = $("editor-content");
+    const hl = $("hl");
+    const text = ta.value.endsWith("\n") ? ta.value : ta.value + "\n";
+    hl.innerHTML = text.split("\n").map(hlLine).join("\n");
+    hl.scrollTop = ta.scrollTop;
+    hl.scrollLeft = ta.scrollLeft;
+  }
+  // </yaml-highlighter>
 
   async function api(path, options) {
     const resp = await fetch(path, Object.assign({ cache: "no-store" }, options));
@@ -649,6 +788,7 @@ def _files_ui() -> str:
       $("editor-tag").hidden = !main;
       $("btn-delete").hidden = main;
       $("editor-content").value = data.content;
+      renderHighlight();
       $("editor").hidden = false;
       $("editor").scrollIntoView({ behavior: "smooth" });
     } catch (e) { status("文件读取失败：" + e, false); }
@@ -658,6 +798,7 @@ def _files_ui() -> str:
     editing = null;
     $("editor").hidden = true;
     $("editor-content").value = "";
+    $("hl").innerHTML = "";
   }
 
   async function saveEditor() {
@@ -695,7 +836,7 @@ def _files_ui() -> str:
     const file = input.files && input.files[0];
     if (!file) { status("请先选择 .yaml 文件", false); return; }
     if (file.size > 1024 * 1024) { status("文件过大（上限 1MB）", false); return; }
-    const name = file.name.split(/[\\\\/]/).pop();
+    const name = file.name.split(/[\\/]/).pop();
     let exists = false;
     try {
       const list = await api("/files/list");
@@ -722,7 +863,7 @@ def _files_ui() -> str:
   });
   $("btn-new").addEventListener("click", () => {
     const name = $("new-name").value.trim();
-    if (!/^[A-Za-z0-9][A-Za-z0-9._-]{0,126}\\.ya?ml$/.test(name)) {
+    if (!/^[A-Za-z0-9][A-Za-z0-9._-]{0,126}\.ya?ml$/.test(name)) {
       status("文件名不合法（字母数字开头，.yaml/.yml 结尾）", false); return;
     }
     editing = { name, main: false };
@@ -730,6 +871,7 @@ def _files_ui() -> str:
     $("editor-tag").hidden = true;
     $("btn-delete").hidden = true;
     $("editor-content").value = "";
+    renderHighlight();
     $("editor").hidden = false;
     $("editor").scrollIntoView({ behavior: "smooth" });
     $("editor-content").focus();
@@ -738,6 +880,22 @@ def _files_ui() -> str:
   $("btn-save").addEventListener("click", saveEditor);
   $("btn-cancel").addEventListener("click", closeEditor);
   $("btn-delete").addEventListener("click", () => { if (editing) deleteFile(editing.name); });
+
+  const editorTA = $("editor-content");
+  editorTA.addEventListener("input", renderHighlight);
+  editorTA.addEventListener("scroll", () => {
+    $("hl").scrollTop = editorTA.scrollTop;
+    $("hl").scrollLeft = editorTA.scrollLeft;
+  });
+  editorTA.addEventListener("keydown", (ev) => {
+    if (ev.key === "Tab") {
+      ev.preventDefault();
+      const start = editorTA.selectionStart, end = editorTA.selectionEnd;
+      editorTA.value = editorTA.value.slice(0, start) + "  " + editorTA.value.slice(end);
+      editorTA.selectionStart = editorTA.selectionEnd = start + 2;
+      renderHighlight();
+    }
+  });
   refresh();
 })();
 </script>

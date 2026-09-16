@@ -236,6 +236,7 @@ class RouteTests(ConfigFilesTestBase):
         http_server.html_response.assert_called_once()
         page = http_server.html_response.call_args.args[1]
         for marker in ('id="file-rows"', 'id="editor"', 'id="btn-upload"',
+                       'id="hl"', "hlLine", "renderHighlight",
                        "/files/list", "/files/save"):
             self.assertIn(marker, page)
         self.assertIn("/files", http_server._web_ui("", ""))
