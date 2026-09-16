@@ -191,6 +191,7 @@ class RouteTests(ConfigFilesTestBase):
         self.post_handler("/files/save", body).do_POST()
         result = self.json_result()
         self.assertFalse(result["success"])
+        self.assertEqual(result["error_code"], "invalid_yaml")
         self.assertIn("YAML", result["error"])
         self.assertFalse((self.games / "bad.yaml").exists())
 
@@ -200,6 +201,7 @@ class RouteTests(ConfigFilesTestBase):
             self.post_handler("/files/save", body).do_POST()
             result = self.json_result()
             self.assertFalse(result["success"], name)
+            self.assertEqual(result["error_code"], "bad_name")
             self.assertIn("文件名", result["error"])
 
     def test_save_main_ignores_name(self):

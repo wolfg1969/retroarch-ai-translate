@@ -102,6 +102,31 @@ are listed (`.device_games.json` stays hidden), content is UTF-8 capped at
 tmp-file-and-replace writes. `load_all()` keys its cache on file mtimes, so
 saved/uploads take effect immediately without restarting the service.
 
+## Web UI i18n
+
+The three browser pages (`_web_ui`, `_settings_ui`, `_files_ui` in
+`http_server.py`) support `zh_CN` (default) and `en` entirely client-side,
+zero dependencies:
+
+- `_UI_STRINGS` is the single source of translations; both locale dicts must
+  have identical key sets (enforced by `tests/test_web_i18n.py`, which also
+  checks every `data-i18n*` attribute and every literal `t("…")` call resolves
+  in both locales, and that English values contain no untranslated CJK).
+- Static markup: `data-i18n="key"` (textContent), `data-i18n-ph` (placeholder),
+  `data-i18n-title` (title); interpolation via `data-i18n-arg-x="…"`
+  attributes (set via JS textContent, so no HTML-escaping needed).
+- Page JS uses `t("key", {name})` for dynamic strings and `tErr(data)` for
+  server errors; pages re-render dynamic areas on the `langchange` event.
+- Server errors raise `UiError(code, **vars)` (a `ValueError` subclass); the
+  Chinese message is rendered from the `errors.<code>` zh_CN template, and
+  routes attach `error_code` + template vars to the JSON via
+  `_error_payload(exc, success=True/False)`. `errors.*` keys == `_ERROR_CODES`.
+- Language resolution: `localStorage["ui_lang"]` → `navigator.language`
+  prefix (zh*/en*) → zh_CN. The shared head snippet comes from
+  `_i18n_snippet()` (injected via f-string on normal pages, placeholder
+  replacement in the raw-string files page); the switcher `<select>` is
+  injected into each page's `[data-lang-slot]`.
+
 ## Vendored py_modules rule
 
 The canonical Python source is `src/`. The decky plugin vendors a copy at `decky-plugin/py_modules/retroarch_ai/`. **Always edit `src/` first**, then sync into the plugin:

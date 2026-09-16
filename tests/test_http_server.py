@@ -209,14 +209,16 @@ class HttpHtmlEscapingTests(unittest.TestCase):
             html = src.http_server._settings_ui()
             self.assertNotIn("sk-test-secret-key", html)
             self.assertNotIn("sk-another-secret", html)
-            self.assertIn("已配置，留空保持不变", html)
+            self.assertIn('data-i18n-ph="settings.key_configured"', html)
 
     def test_web_ui_escapes_game_names(self):
         import src.http_server
         from src import game_config as gc
         malicious = [{"game_id": "test", "display_name": '<script>alert("xss")</script>'}]
         with patch.object(gc, 'load_all', return_value=malicious),              patch.object(gc, 'get_game_for_ip', return_value='test'):
+            # Strip the trusted i18n bootstrap so only user data is checked.
             html = src.http_server._web_ui("test", "192.0.2.10")
+            html = html.replace(src.http_server._i18n_snippet(), "")
             self.assertIn('&lt;script&gt;', html)
             self.assertIn('&gt;', html)
             self.assertNotIn('<script>', html)
@@ -226,6 +228,7 @@ class HttpHtmlEscapingTests(unittest.TestCase):
         from src import game_config as gc
         with patch.object(gc, 'load_all', return_value=[{"game_id": "test"}]),              patch.object(gc, 'get_game_for_ip', return_value=''):
             html = src.http_server._web_ui("", '<script>alert("xss")</script>')
+            html = html.replace(src.http_server._i18n_snippet(), "")
             self.assertNotIn('<script>', html)
             self.assertIn('&lt;', html)
 
@@ -301,30 +304,28 @@ class SettingsBackupRestoreTests(unittest.TestCase):
                 "settings": {"vision_ocr_model": "  m/new  "},
             }
         ).encode("utf-8")
-        updates, error = http_server._parse_restore_payload(wrapped)
-        self.assertIsNone(error)
+        updates = http_server._parse_restore_payload(wrapped)
         self.assertEqual(updates, {"vision_ocr_model": "m/new"})
 
         flat = json.dumps(
             {"translate_model": "t/x", "unrelated": "ignored"}
         ).encode("utf-8")
-        updates, error = http_server._parse_restore_payload(flat)
-        self.assertIsNone(error)
+        updates = http_server._parse_restore_payload(flat)
         self.assertEqual(updates, {"translate_model": "t/x"})
 
     def test_parse_rejects_invalid_backups(self):
         cases = (
-            b"{not json",
-            b"[1,2,3]",
-            json.dumps({"settings": "nope"}).encode(),
-            json.dumps({"vision_ocr_model": 123}).encode(),
-            json.dumps({"unknown_key": "x"}).encode(),
+            (b"{not json", "invalid_json"),
+            (b"[1,2,3]", "backup_not_object"),
+            (json.dumps({"settings": "nope"}).encode(), "backup_empty"),
+            (json.dumps({"vision_ocr_model": 123}).encode(), "setting_not_string"),
+            (json.dumps({"unknown_key": "x"}).encode(), "backup_empty"),
         )
-        for raw in cases:
+        for raw, code in cases:
             with self.subTest(raw=raw):
-                updates, error = http_server._parse_restore_payload(raw)
-                self.assertIsNone(updates)
-                self.assertIsInstance(error, str)
+                with self.assertRaises(http_server.UiError) as ctx:
+                    http_server._parse_restore_payload(raw)
+                self.assertEqual(ctx.exception.code, code)
 
     def test_restore_route_merges_applies_and_replies_success(self):
         current = {key: "" for key in http_server.SETTINGS_DEFAULTS}
